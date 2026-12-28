@@ -27,10 +27,11 @@
  * (CONFIG.trendCheckEnabled) is off by default.
  *
  * The alert is ONE Slack message (chat.postMessage with a bot token): a table
- * with one row per report and three columns, Project, Report (linked to the
- * report) and Status (a colored dot). There are no thread
- * replies. A very long alert continues in a second message, because Slack
- * limits the size of one table.
+ * with one row per report and four columns, Project, Report (linked to the
+ * report), Status (a colored dot) and Remark (what is wrong and for how long,
+ * such as "0 data count · day 3"). There are no thread replies. A very long
+ * alert continues in a second message, because Slack limits the size of one
+ * table.
  */
 
 const CONFIG = Object.freeze({
@@ -99,7 +100,14 @@ const CONFIG = Object.freeze({
   // latest one only, so the same project does not appear twice. Set to false
   // to include every digest.
   onlyLatestDigestPerProject: true,
-  dailySheetPrefix: 'Digest Summary - '
+  dailySheetPrefix: 'Digest Summary - ',
+  // How far back the daily tabs are read to work out how long a report has
+  // had its problem. A longer problem shows as "day 35+".
+  statusHistoryDays: 35,
+  // The tab where the team lists reports that may have 0 data for some days,
+  // and the hidden tab that remembers when each report last had data.
+  zeroRulesSheet: 'Zero Data Rules',
+  reportListSheet: 'Report List'
 });
 
 const SUMMARY_HEADERS = Object.freeze([
@@ -122,7 +130,42 @@ const SUMMARY_HEADERS = Object.freeze([
   'Digest Status',
   'Alert Summary',
   'Slack Alert Required',
-  'Message ID'
+  'Message ID',
+  'Report Status'
+]);
+
+/**
+ * Words written in the sheet's Report Status column, by severity. They are
+ * read back to work out how many days a report has had its problem.
+ */
+const SHEET_STATUS = Object.freeze({ 3: 'Red', 2: 'Yellow', 1: 'Running', 0: 'OK' });
+
+/**
+ * Report Status of a report with 0 data that is still within its limit in the
+ * Zero Data Rules tab.
+ */
+const ZERO_ALLOWED_STATUS = '0 allowed';
+
+/**
+ * Layout of the Zero Data Rules tab: a line of help, the headings, then one
+ * rule per row. The team fills in the first three columns, the script the rest.
+ */
+const ZERO_RULES_HEADERS = Object.freeze([
+  'Project',
+  'Report',
+  'Days allowed at 0',
+  'Last had data',
+  'Days at 0',
+  'Right now'
+]);
+const ZERO_RULES_FIRST_ROW = 3;
+
+const REPORT_LIST_HEADERS = Object.freeze([
+  'Project',
+  'Report',
+  'First seen',
+  'Last seen',
+  'Last had data'
 ]);
 
 /**
@@ -564,6 +607,7 @@ function buildTodaysEvaluations_(spreadsheet, alertWindow) {
   });
 
   writeDailySummarySheet_(spreadsheet, sheetName, evaluations);
+  updateZeroDataTabs_(spreadsheet, digests);
   orderDailySummarySheets_(spreadsheet);
 
   return { sheetName: sheetName, evaluations: evaluations };
@@ -571,7 +615,8 @@ function buildTodaysEvaluations_(spreadsheet, alertWindow) {
 
 /**
  * Manual and silent: adds the digests of the current window to today's sheet
- * tab without posting to Slack and without moving the saved window.
+ * tab without posting to Slack and without moving the saved window. Also
+ * creates the Zero Data Rules tab, so it can be filled in before the next run.
  */
 function refreshDigestSheet() {
   const snapshot = buildTodaysEvaluations_(getBoundSpreadsheet_());
@@ -830,6 +875,8 @@ function runDigestAlert_() {
       return;
     }
 
+    addProblemAges_(spreadsheet, models, snapshot.evaluations);
+
     const outcome = postAlertToChannels_(slack, channels, models);
 
     channels.forEach(function(channel) {
@@ -867,7 +914,8 @@ function isIgnoredProject_(projectName) {
 /**
  * Loads only digest messages received inside the alert window. When no
  * window is passed, the current one (saved start to now) is used without
- * changing anything.
+ * changing anything. The Zero Data Rules are applied here, so every run,
+ * preview and test treats them the same way.
  */
 function loadCurrentDigests_(alertWindow) {
   const range = alertWindow || resolveAlertWindow_(new Date());
@@ -876,7 +924,7 @@ function loadCurrentDigests_(alertWindow) {
   const afterSeconds = Math.floor((range.start - 60 * 60 * 1000) / 1000);
   const query = CONFIG.currentGmailQuery + ' after:' + afterSeconds;
 
-  return getDigestMessages_(query, range.start, range.end)
+  const digests = getDigestMessages_(query, range.start, range.end)
     .map(parseDigestMessage_)
     .filter(function(digest) {
       return digest !== null && !isIgnoredProject_(digest.projectName);
@@ -884,6 +932,10 @@ function loadCurrentDigests_(alertWindow) {
     .sort(function(a, b) {
       return a.receivedAt.getTime() - b.receivedAt.getTime();
     });
+
+  applyZeroRules_(digests);
+
+  return digests;
 }
 
 /**
@@ -1473,7 +1525,7 @@ function dailySheetDateKey_(sheetName) {
  * Reconstructs the minimal digest objects required for seven-day comparisons.
  */
 function readHistoryDigestsFromSheet_(sheet) {
-  if (sheet.getLastRow() < 2 || sheet.getLastColumn() < SUMMARY_HEADERS.length) {
+  if (sheet.getLastRow() < 2) {
     return [];
   }
 
@@ -1570,7 +1622,9 @@ function writeDailySummarySheet_(spreadsheet, sheetName, evaluations) {
     sheet.getFilter().remove();
   }
 
-  if (sheet.getLastRow() === 0) {
+  // New tab, or a tab started today by a version without the last column.
+  if (sheet.getRange(1, SUMMARY_HEADERS.length).getValue() !==
+      SUMMARY_HEADERS[SUMMARY_HEADERS.length - 1]) {
     sheet.getRange(1, 1, 1, SUMMARY_HEADERS.length).setValues([SUMMARY_HEADERS.slice()]);
     sheet.setFrozenRows(1);
     sheet.getRange(1, 1, 1, SUMMARY_HEADERS.length)
@@ -1628,6 +1682,8 @@ function buildSummaryRows_(evaluations) {
   const rows = [];
 
   evaluations.forEach(function(item) {
+    const severities = reportSeverities_(item);
+
     item.digest.rows.forEach(function(reportRow) {
       rows.push({
         receivedAt: item.digest.receivedAt,
@@ -1651,7 +1707,8 @@ function buildSummaryRows_(evaluations) {
           digestStatus_(item.result),
           buildSheetAlertSummary_(item.digest, reportRow, item.result),
           item.result.shouldAlert,
-          item.digest.messageId
+          item.digest.messageId,
+          sheetStatus_(reportRow, severities)
         ]
       });
     });
@@ -1667,6 +1724,231 @@ function buildSummaryRows_(evaluations) {
     return String(a.values[3]).localeCompare(String(b.values[3]));
   }).map(function(item) {
     return item.values;
+  });
+}
+
+/**
+ * The color of every report that needs attention in one digest, by lowercase
+ * report name: 3 red, 2 yellow, 1 still running. A report not in the list is
+ * fine.
+ */
+function reportSeverities_(evaluation) {
+  const severities = new Map();
+
+  if (!evaluation.result.shouldAlert) {
+    return severities;
+  }
+
+  const model = buildProjectAlertModel_(evaluation);
+
+  model.processing.forEach(function(row) {
+    severities.set(normalizeText_(row.report).toLowerCase(), 1);
+  });
+  model.items.forEach(function(item) {
+    severities.set(item.key, item.severity);
+  });
+
+  return severities;
+}
+
+/**
+ * The word for the Report Status column of one report row.
+ */
+function sheetStatus_(row, severities) {
+  const severity = severities.get(normalizeText_(row.report).toLowerCase()) || 0;
+
+  return severity === 0 && row.isZeroAllowed ? ZERO_ALLOWED_STATUS : SHEET_STATUS[severity];
+}
+
+/**
+ * Adds how long each report has had its current color to the alert, as
+ * item.age: "new" on the first day, then "day 2", "day 3" and so on. It
+ * compares with the earlier digests logged in the daily tabs, plus the ones
+ * passed in, which may not be logged yet. Changes nothing in the sheet.
+ *
+ * The age is left out when it is not known: for the first day after this
+ * column was added, and for a report missing from the digest's main table.
+ * A problem here never stops the alert; it is then posted without ages.
+ *
+ * A report over its limit in Zero Data Rules already has its age: the days
+ * since it last had data.
+ */
+function addProblemAges_(spreadsheet, models, evaluations) {
+  try {
+    const targets = [];
+
+    models.forEach(function(model) {
+      const logged = new Set(model.digest.rows.map(function(row) {
+        return normalizeText_(row.report).toLowerCase();
+      }));
+
+      model.items.forEach(function(item) {
+        if (!item.age && logged.has(item.key)) {
+          targets.push({
+            item: item,
+            key: statusLogKey_(model.projectName, item.report),
+            status: SHEET_STATUS[item.severity],
+            at: model.digest.receivedAt.getTime()
+          });
+        }
+      });
+    });
+
+    if (targets.length === 0) {
+      return;
+    }
+
+    const log = { byReport: new Map(), earliest: Infinity };
+
+    evaluations.forEach(function(evaluation) {
+      const severities = reportSeverities_(evaluation);
+
+      evaluation.digest.rows.forEach(function(row) {
+        addToStatusLog_(log, evaluation.digest.projectName, row.report,
+          evaluation.digest.receivedAt.getTime(),
+          sheetStatus_(row, severities));
+      });
+    });
+
+    // Newest tab first, and only as many tabs as needed.
+    const sheets = statusHistorySheets_(spreadsheet);
+    let open = targets;
+
+    for (let index = 0; index <= sheets.length && open.length > 0; index++) {
+      if (index > 0) {
+        readStatusesFromSheet_(sheets[index - 1], log);
+      }
+
+      open = open.filter(function(target) {
+        const age = problemAge_(target, log);
+
+        target.item.age = age.text;
+        return !age.isFinal;
+      });
+    }
+  } catch (error) {
+    console.log('Could not work out how long the problems have lasted: %s', error.message);
+  }
+}
+
+/**
+ * Walks back from the current digest while the report keeps the same color.
+ * A digest where the report was still running says nothing, so it is skipped.
+ * isFinal is false while an older tab could still change the answer.
+ */
+function problemAge_(target, log) {
+  // One second of margin, so the current digest never counts as an earlier one.
+  const earlier = (log.byReport.get(target.key) || []).filter(function(entry) {
+    return entry.at < target.at - 1000 && entry.status !== SHEET_STATUS[1];
+  }).sort(function(a, b) {
+    return b.at - a.at;
+  });
+  const stop = earlier.find(function(entry) {
+    return entry.status !== target.status;
+  });
+  const same = stop ? earlier.slice(0, earlier.indexOf(stop)) : earlier;
+  const firstAt = same.length > 0 ? same[same.length - 1].at : target.at;
+  const day = localDayNumber_(target.at) - localDayNumber_(firstAt) + 1;
+  // "new" needs proof: an earlier digest with another color, or a log that
+  // goes back to an earlier day and does not have this problem.
+  const known = day > 1 ||
+    (stop ? stop.status !== '' : localDayNumber_(log.earliest) < localDayNumber_(target.at));
+  let text = '';
+
+  if (known) {
+    text = day === 1
+      ? 'new'
+      : 'day ' + (day > CONFIG.statusHistoryDays ? CONFIG.statusHistoryDays + '+' : day);
+  }
+
+  return { text: text, isFinal: stop !== undefined };
+}
+
+/**
+ * Counts days in reportTimezone, so two times can be compared by date.
+ * An unknown time (Infinity) counts as later than any day.
+ */
+function localDayNumber_(milliseconds) {
+  if (!Number.isFinite(milliseconds)) {
+    return Infinity;
+  }
+
+  return Date.parse(Utilities.formatDate(
+    new Date(milliseconds), CONFIG.reportTimezone, 'yyyy-MM-dd') + 'T00:00:00Z') / 86400000;
+}
+
+/**
+ * Identifies a report in the status log: digest project and report name.
+ */
+function statusLogKey_(projectName, report) {
+  return normalizeText_(projectName).toLowerCase() + '|' + normalizeText_(report).toLowerCase();
+}
+
+/**
+ * Adds one observation to the status log. An empty status means the tab was
+ * written before the Report Status column existed.
+ */
+function addToStatusLog_(log, projectName, report, at, status) {
+  const key = statusLogKey_(projectName, report);
+
+  if (!log.byReport.has(key)) {
+    log.byReport.set(key, []);
+  }
+
+  log.byReport.get(key).push({ at: at, status: status });
+
+  if (status !== '') {
+    log.earliest = Math.min(log.earliest, at);
+  }
+}
+
+/**
+ * The daily tabs of the last statusHistoryDays days, newest first.
+ */
+function statusHistorySheets_(spreadsheet) {
+  const cutoffKey = Utilities.formatDate(
+    new Date(Date.now() - CONFIG.statusHistoryDays * 24 * 60 * 60 * 1000),
+    CONFIG.reportTimezone,
+    'yyyy-MM-dd'
+  );
+
+  return spreadsheet.getSheets().filter(function(sheet) {
+    const dateKey = dailySheetDateKey_(sheet.getName());
+
+    return dateKey !== '' && dateKey >= cutoffKey;
+  }).sort(function(a, b) {
+    return dailySheetDateKey_(b.getName()).localeCompare(dailySheetDateKey_(a.getName()));
+  });
+}
+
+/**
+ * Adds the report statuses of one daily tab to the status log.
+ */
+function readStatusesFromSheet_(sheet, log) {
+  if (sheet.getLastRow() < 2) {
+    return;
+  }
+
+  const values = sheet.getDataRange().getValues();
+  const headers = values[0].map(function(header) {
+    return String(header).trim();
+  });
+  const receivedIndex = headers.indexOf('Email Received At');
+  const projectIndex = headers.indexOf('Digest Project');
+  const reportIndex = headers.indexOf('Report');
+  const statusIndex = headers.indexOf('Report Status');
+
+  if (receivedIndex === -1 || projectIndex === -1 || reportIndex === -1) {
+    return;
+  }
+
+  values.slice(1).forEach(function(row) {
+    const at = new Date(row[receivedIndex]).getTime();
+
+    if (row[receivedIndex] !== '' && Number.isFinite(at)) {
+      addToStatusLog_(log, row[projectIndex], row[reportIndex], at,
+        statusIndex === -1 ? '' : String(row[statusIndex]).trim());
+    }
   });
 }
 
@@ -1695,7 +1977,9 @@ function buildSheetAlertSummary_(digest, reportRow, result) {
     parts.push('Still processing');
   }
 
-  if (result.flaggedRows.some(function(row) {
+  if (reportRow.isOverZeroLimit) {
+    parts.push('0 data for ' + reportRow.zeroDays + ' day(s), longer than allowed');
+  } else if (result.flaggedRows.some(function(row) {
     return reportKey_(row) === reportKey_(reportRow);
   })) {
     parts.push('Comment: ' + reportRow.comment);
@@ -1723,7 +2007,8 @@ function buildSheetAlertSummary_(digest, reportRow, result) {
 }
 
 /**
- * Places generated daily tabs at the front in descending creation-date order.
+ * Places the Zero Data Rules tab first, then the generated daily tabs in
+ * descending creation-date order.
  */
 function orderDailySummarySheets_(spreadsheet) {
   const previouslyActiveSheet = spreadsheet.getActiveSheet();
@@ -1736,7 +2021,9 @@ function orderDailySummarySheets_(spreadsheet) {
         .localeCompare(dailySheetDateKey_(a.getName()));
     });
 
-  dailySheets.forEach(function(sheet, index) {
+  const rulesSheet = spreadsheet.getSheetByName(CONFIG.zeroRulesSheet);
+
+  (rulesSheet ? [rulesSheet] : []).concat(dailySheets).forEach(function(sheet, index) {
     spreadsheet.setActiveSheet(sheet);
     spreadsheet.moveActiveSheet(index + 1);
   });
@@ -1744,6 +2031,488 @@ function orderDailySummarySheets_(spreadsheet) {
   if (previouslyActiveSheet) {
     spreadsheet.setActiveSheet(previouslyActiveSheet);
   }
+}
+
+/**
+ * Applies the Zero Data Rules tab to the digests. For a report listed there
+ * whose latest result is 0 data:
+ *   Within its limit: its 0 data flags are taken out, meaning the comment in
+ *     the main table, a SUCCESS row with no records under Failed runs, and
+ *     Data validation, since there was no data to check. A FAILED run, a
+ *     failed child process and a long run still alert.
+ *   Over its limit: it is flagged, even when the digest says OK.
+ * If the rules cannot be read, the alert is made without them.
+ */
+function applyZeroRules_(digests) {
+  try {
+    const spreadsheet = getBoundSpreadsheet_();
+    const rules = readZeroRules_(spreadsheet);
+
+    if (rules.size === 0) {
+      return;
+    }
+
+    const list = readReportList_(spreadsheet);
+
+    addDigestsToReportList_(list, digests);
+    digests.forEach(function(digest) {
+      applyZeroRulesToDigest_(digest, rules, list);
+    });
+  } catch (error) {
+    console.log('Could not use the %s tab, so it was left out: %s',
+      CONFIG.zeroRulesSheet, error.message);
+  }
+}
+
+/**
+ * Applies the rules to one digest, changing its rows, sections and counts.
+ */
+function applyZeroRulesToDigest_(digest, rules, list) {
+  const at = digest.receivedAt.getTime();
+  const reports = new Set(digest.rows.map(function(row) {
+    return normalizeText_(row.report).toLowerCase();
+  }));
+  const isEmptySuccess = function(detail) {
+    return /^success/i.test(normalizeText_(detail.status)) &&
+      /^0*(\.0+)?$/.test(normalizeText_(detail.recordCount));
+  };
+
+  reports.forEach(function(report) {
+    const key = statusLogKey_(digest.projectName, report);
+
+    if (!rules.has(key)) {
+      return;
+    }
+
+    const isReport = function(item) {
+      return normalizeText_(item.report).toLowerCase() === report;
+    };
+    const finished = digest.rows.filter(function(row) {
+      return isReport(row) && !row.isProcessing;
+    });
+    // While a new run is going, only Failed runs shows what the last one did.
+    const isZero = finished.length > 0
+      ? finished.every(function(row) {
+        return row.currentCount === 0;
+      })
+      : (digest.alertDetails.failedRuns || []).some(function(detail) {
+        return isReport(detail) && isEmptySuccess(detail);
+      });
+
+    if (!isZero) {
+      return;
+    }
+
+    const days = daysWithoutData_(list.get(key), at);
+
+    if (days > rules.get(key)) {
+      digest.rows.filter(isReport).forEach(function(row) {
+        row.isOverZeroLimit = !row.isProcessing;
+        row.zeroDays = days;
+      });
+      return;
+    }
+
+    finished.forEach(function(row) {
+      row.isZeroAllowed = true;
+    });
+    removeDetails_(digest, 'failedRuns', function(detail) {
+      return isReport(detail) && isEmptySuccess(detail);
+    });
+    removeDetails_(digest, 'dataValidation', isReport);
+  });
+
+  // The Data alerts count must not stand for rows that were just taken out.
+  if (digest.rows.some(function(row) {
+    return row.isZeroAllowed;
+  })) {
+    digest.sectionCounts.dataAlerts = Math.min(
+      digest.sectionCounts.dataAlerts || 0,
+      digest.rows.filter(isFlaggedRow_).length
+    );
+  }
+}
+
+/**
+ * Takes matching rows out of a digest section and lowers its count.
+ */
+function removeDetails_(digest, sectionKey, matches) {
+  const details = digest.alertDetails[sectionKey] || [];
+  const kept = details.filter(function(detail) {
+    return !matches(detail);
+  });
+
+  digest.alertDetails[sectionKey] = kept;
+  digest.sectionCounts[sectionKey] = Math.max(
+    0,
+    (digest.sectionCounts[sectionKey] || 0) - (details.length - kept.length)
+  );
+}
+
+/**
+ * Whole days a report has been without data at a given time: 1 on the day
+ * after it last had data. A report that never had data counts from the day it
+ * was first seen.
+ */
+function daysWithoutData_(entry, at) {
+  if (!entry) {
+    return 1;
+  }
+
+  const days = entry.lastData === null
+    ? localDayNumber_(at) - localDayNumber_(entry.firstSeen) + 1
+    : localDayNumber_(at) - localDayNumber_(entry.lastData);
+
+  return Math.max(0, days);
+}
+
+/**
+ * Reads one row of the Zero Data Rules tab.
+ */
+function parseZeroRule_(values) {
+  const project = normalizeText_(values[0]);
+  const report = normalizeText_(values[1]);
+  const daysText = String(values[2] === null || values[2] === undefined ? '' : values[2]).trim();
+
+  return {
+    key: statusLogKey_(project, report),
+    isBlank: project === '' && report === '' && daysText === '',
+    isComplete: project !== '' && report !== '' && daysText !== '',
+    days: /^\d+$/.test(daysText) && Number(daysText) >= 1 ? Number(daysText) : null
+  };
+}
+
+/**
+ * The usable rules, as report key and days allowed. When a report is listed
+ * twice, the first row counts.
+ */
+function readZeroRules_(spreadsheet) {
+  const rules = new Map();
+  const sheet = spreadsheet.getSheetByName(CONFIG.zeroRulesSheet);
+
+  if (!sheet || sheet.getLastRow() < ZERO_RULES_FIRST_ROW) {
+    return rules;
+  }
+
+  sheet.getRange(ZERO_RULES_FIRST_ROW, 1, sheet.getLastRow() - ZERO_RULES_FIRST_ROW + 1, 3)
+    .getValues()
+    .map(parseZeroRule_)
+    .forEach(function(rule) {
+      if (rule.isComplete && rule.days !== null && !rules.has(rule.key)) {
+        rules.set(rule.key, rule.days);
+      }
+    });
+
+  return rules;
+}
+
+/**
+ * Every report seen so far, by report key: its names, when it was first and
+ * last seen in a digest, and when it last had data (null if never). Read from
+ * the hidden Report List tab, or from the daily tabs when there is none yet.
+ */
+function readReportList_(spreadsheet) {
+  const list = new Map();
+  const sheet = spreadsheet.getSheetByName(CONFIG.reportListSheet);
+
+  if (!sheet) {
+    spreadsheet.getSheets().filter(function(dailySheet) {
+      return dailySheetDateKey_(dailySheet.getName()) !== '';
+    }).forEach(function(dailySheet) {
+      addDigestsToReportList_(list, readHistoryDigestsFromSheet_(dailySheet));
+    });
+
+    return list;
+  }
+
+  if (sheet.getLastRow() < 2) {
+    return list;
+  }
+
+  sheet.getRange(2, 1, sheet.getLastRow() - 1, REPORT_LIST_HEADERS.length).getValues()
+    .forEach(function(values) {
+      const firstSeen = new Date(values[2]).getTime();
+      const lastSeen = new Date(values[3]).getTime();
+      const lastData = values[4] === '' ? null : new Date(values[4]).getTime();
+
+      if (normalizeText_(values[1]) !== '' && Number.isFinite(firstSeen) &&
+          Number.isFinite(lastSeen)) {
+        list.set(statusLogKey_(values[0], values[1]), {
+          project: normalizeText_(values[0]),
+          report: normalizeText_(values[1]),
+          firstSeen: firstSeen,
+          lastSeen: lastSeen,
+          lastData: Number.isFinite(lastData) ? lastData : null
+        });
+      }
+    });
+
+  return list;
+}
+
+/**
+ * Adds digests to the report list. Reading the same digest twice changes
+ * nothing. A running report has no result yet, so it only gets on the list.
+ */
+function addDigestsToReportList_(list, digests) {
+  digests.forEach(function(digest) {
+    const at = digest.receivedAt.getTime();
+
+    digest.rows.forEach(function(row) {
+      if (normalizeText_(row.report) === '') {
+        return;
+      }
+
+      const key = statusLogKey_(digest.projectName, row.report);
+
+      if (!list.has(key)) {
+        list.set(key, {
+          project: normalizeText_(digest.projectName),
+          report: normalizeText_(row.report),
+          firstSeen: at,
+          lastSeen: at,
+          lastData: null
+        });
+      }
+
+      const entry = list.get(key);
+
+      entry.firstSeen = Math.min(entry.firstSeen, at);
+
+      if (!row.isProcessing) {
+        entry.lastSeen = Math.max(entry.lastSeen, at);
+
+        if (row.currentCount > 0) {
+          entry.lastData = Math.max(entry.lastData || 0, at);
+        }
+      }
+    });
+  });
+}
+
+/**
+ * Saves the report list, creates the Zero Data Rules tab when it is missing
+ * and refreshes what it shows. A problem here never stops the alert.
+ */
+function updateZeroDataTabs_(spreadsheet, digests) {
+  try {
+    const list = readReportList_(spreadsheet);
+
+    addDigestsToReportList_(list, digests);
+    writeReportList_(spreadsheet, list);
+    refreshZeroRules_(
+      spreadsheet.getSheetByName(CONFIG.zeroRulesSheet) || createZeroRulesSheet_(spreadsheet),
+      list
+    );
+  } catch (error) {
+    console.log('Could not update the %s tab: %s', CONFIG.zeroRulesSheet, error.message);
+  }
+}
+
+/**
+ * Writes the hidden Report List tab, sorted by project and report.
+ */
+function writeReportList_(spreadsheet, list) {
+  let sheet = spreadsheet.getSheetByName(CONFIG.reportListSheet);
+
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(CONFIG.reportListSheet);
+    // Plain text, so a report named "007" keeps its name.
+    sheet.getRange('A:B').setNumberFormat('@');
+    sheet.getRange('C:E').setNumberFormat('yyyy-mm-dd hh:mm:ss');
+    sheet.hideSheet();
+  }
+
+  const rows = Array.from(list.values()).sort(function(a, b) {
+    return a.project.localeCompare(b.project) || a.report.localeCompare(b.report);
+  }).map(function(entry) {
+    return [
+      entry.project,
+      entry.report,
+      new Date(entry.firstSeen),
+      new Date(entry.lastSeen),
+      entry.lastData === null ? '' : new Date(entry.lastData)
+    ];
+  });
+  const values = [REPORT_LIST_HEADERS.slice()].concat(rows);
+
+  if (sheet.getMaxRows() < values.length) {
+    sheet.insertRowsAfter(sheet.getMaxRows(), values.length - sheet.getMaxRows());
+  }
+
+  sheet.getRange(1, 1, values.length, REPORT_LIST_HEADERS.length).setValues(values);
+}
+
+/**
+ * Creates the Zero Data Rules tab with its help line, headings and dropdowns.
+ */
+function createZeroRulesSheet_(spreadsheet) {
+  const sheet = spreadsheet.insertSheet(CONFIG.zeroRulesSheet);
+  const ruleRows = sheet.getMaxRows() - ZERO_RULES_FIRST_ROW + 1;
+  const projects = spreadsheet.getSheetByName(CONFIG.reportListSheet).getRange('A2:A');
+
+  sheet.getRange('A:B').setNumberFormat('@');
+  sheet.getRange('D:D').setNumberFormat('@');
+  sheet.getRange(1, 1).setValue('Reports that may have 0 data for a while. Pick a project, ' +
+    'pick a report and type the days. The gray columns fill in by themselves. ' +
+    'To remove a rule, clear its first three cells.');
+  sheet.getRange(1, 1).setFontStyle('italic');
+  sheet.getRange(2, 1, 1, ZERO_RULES_HEADERS.length)
+    .setValues([ZERO_RULES_HEADERS.slice()])
+    .setFontWeight('bold')
+    .setFontColor('#ffffff')
+    .setBackground('#1f4e78');
+  sheet.getRange(ZERO_RULES_FIRST_ROW, 4, ruleRows, 3).setBackground('#f3f3f3');
+  sheet.getRange(ZERO_RULES_FIRST_ROW, 1, ruleRows, 1).setDataValidation(
+    SpreadsheetApp.newDataValidation()
+      .requireValueInRange(projects, true)
+      .setAllowInvalid(false)
+      .setHelpText('Pick a project from the list.')
+      .build()
+  );
+  sheet.getRange(ZERO_RULES_FIRST_ROW, 3, ruleRows, 1).setDataValidation(
+    SpreadsheetApp.newDataValidation()
+      .requireNumberBetween(1, 3650)
+      .setAllowInvalid(false)
+      .setHelpText('Type a whole number of days, for example 7.')
+      .build()
+  );
+  sheet.setFrozenRows(2);
+  [260, 260, 130, 150, 90, 300].forEach(function(width, index) {
+    sheet.setColumnWidth(index + 1, width);
+  });
+  sheet.setTabColor('#e69138');
+
+  return sheet;
+}
+
+/**
+ * Fills in the last three columns of the Zero Data Rules tab.
+ */
+function refreshZeroRules_(sheet, list) {
+  const rowCount = sheet.getLastRow() - ZERO_RULES_FIRST_ROW + 1;
+
+  if (rowCount < 1) {
+    return;
+  }
+
+  const seen = new Set();
+  const results = sheet.getRange(ZERO_RULES_FIRST_ROW, 1, rowCount, 3).getValues()
+    .map(function(values) {
+      const rule = parseZeroRule_(values);
+
+      if (rule.isBlank) {
+        return ['', '', ''];
+      }
+
+      if (!rule.isComplete) {
+        return ['', '', 'Not active yet: fill in project, report and days'];
+      }
+
+      if (rule.days === null) {
+        return ['', '', 'Not active: days must be a whole number, 1 or more'];
+      }
+
+      if (seen.has(rule.key)) {
+        return ['', '', 'Not used: this report is already listed above'];
+      }
+
+      seen.add(rule.key);
+
+      const entry = list.get(rule.key);
+
+      if (!entry) {
+        return ['', '', 'Not found in any digest: pick from the list'];
+      }
+
+      const days = daysWithoutData_(entry, entry.lastSeen);
+      const lastData = entry.lastData === null
+        ? 'Never seen with data'
+        : formatWindowTime_(entry.lastData).slice(0, 10);
+
+      if (days === 0) {
+        return [lastData, 0, 'Has data'];
+      }
+
+      return [lastData, days, days > rule.days
+        ? 'Over the limit: alerting'
+        : 'Quiet: alerts after ' + rule.days + (rule.days === 1 ? ' day' : ' days') + ' at 0'];
+    });
+
+  sheet.getRange(ZERO_RULES_FIRST_ROW, 4, rowCount, 3).setValues(results);
+}
+
+/**
+ * Runs by itself whenever someone edits the sheet. In the Zero Data Rules tab
+ * it offers only the reports of the picked project and shows at once what the
+ * rule does. It needs no trigger and no permission; never run it by hand.
+ */
+function onEdit(event) {
+  const range = event && event.range;
+  const sheet = range && range.getSheet();
+
+  if (!sheet || sheet.getName() !== CONFIG.zeroRulesSheet || range.getColumn() > 3) {
+    return;
+  }
+
+  const list = readReportList_(sheet.getParent());
+
+  if (range.getColumn() === 1) {
+    const first = Math.max(range.getRow(), ZERO_RULES_FIRST_ROW);
+    // Google stops this function after 30 seconds, so big pastes are capped.
+    const last = Math.min(range.getLastRow(), first + 49);
+
+    for (let row = first; row <= last; row++) {
+      offerReportsOfProject_(sheet, row, list);
+    }
+  }
+
+  refreshZeroRules_(sheet, list);
+}
+
+/**
+ * Sets the Report dropdown of one rule to the reports of its project, and
+ * clears a report that belongs to another project.
+ */
+function offerReportsOfProject_(sheet, row, list) {
+  const project = normalizeText_(sheet.getRange(row, 1).getValue()).toLowerCase();
+  const cell = sheet.getRange(row, 2);
+  const reports = Array.from(list.values()).filter(function(entry) {
+    return entry.project.toLowerCase() === project;
+  }).map(function(entry) {
+    return entry.report;
+  });
+
+  if (reports.indexOf(normalizeText_(cell.getValue())) === -1) {
+    cell.clearContent();
+  }
+
+  if (reports.length === 0) {
+    cell.clearDataValidations();
+    return;
+  }
+
+  // Google allows 500 choices in a dropdown; beyond that, typing is allowed.
+  cell.setDataValidation(SpreadsheetApp.newDataValidation()
+    .requireValueInList(reports.slice(0, 500), true)
+    .setAllowInvalid(reports.length > 500)
+    .setHelpText('Pick a report of this project.')
+    .build());
+}
+
+/**
+ * True when a row of the main table needs attention: the digest put a comment
+ * on it, or it is over its limit in the Zero Data Rules tab.
+ */
+function isFlaggedRow_(row) {
+  const comment = row.comment.trim().toUpperCase();
+
+  if (row.isZeroAllowed || row.isOverZeroLimit) {
+    return row.isOverZeroLimit === true;
+  }
+
+  return !row.isProcessing && comment !== '' && comment !== 'OK' && comment !== '-' &&
+    !isIgnorableFillFlag_(row);
 }
 
 /**
@@ -1756,11 +2525,7 @@ function evaluateDigest_(currentDigest, history) {
   const processingRows = currentDigest.rows.filter(function(row) {
     return row.isProcessing;
   });
-  const flaggedRows = currentDigest.rows.filter(function(row) {
-    const comment = row.comment.trim().toUpperCase();
-    return !row.isProcessing && comment !== '' && comment !== 'OK' && comment !== '-' &&
-      !isIgnorableFillFlag_(row);
-  });
+  const flaggedRows = currentDigest.rows.filter(isFlaggedRow_);
 
   if (activeSections.length > 0 || flaggedRows.length > 0 || processingRows.length > 0) {
     return {
@@ -1794,8 +2559,9 @@ function evaluateDigest_(currentDigest, history) {
  */
 function compareWithSevenDayHistory_(currentDigest, history) {
   return currentDigest.rows.reduce(function(alerts, currentRow) {
-    // A running row has incomplete values and must not generate a trend alert.
-    if (currentRow.isProcessing) {
+    // A running row has incomplete values and must not generate a trend alert,
+    // nor must a report that may have 0 data.
+    if (currentRow.isProcessing || currentRow.isZeroAllowed) {
       return alerts;
     }
 
@@ -1900,10 +2666,8 @@ function buildProjectAlertModel_(evaluation) {
     const report = normalizeText_(row.report);
     const key = report.toLowerCase();
 
-    if (itemsByKey.has(key)) {
-      // The report has a problem from an earlier run and a new run had started.
-      itemsByKey.get(key).running = true;
-    } else if (report && !seenProcessing.has(key)) {
+    // A report that already has a problem keeps its own row and color.
+    if (report && !itemsByKey.has(key) && !seenProcessing.has(key)) {
       seenProcessing.add(key);
       processing.push({ report: report, reportUrl: row.reportUrl || '' });
     }
@@ -2012,8 +2776,7 @@ function buildAlertItems_(digest, result) {
         key: key,
         reportUrl: row.reportUrl || '',
         severity: severity,
-        findings: findings.slice(),
-        running: false
+        findings: findings.slice()
       });
       return;
     }
@@ -2046,8 +2809,25 @@ function buildAlertItems_(digest, result) {
     (result.alertDetails[section.key] || []).forEach(function(detail) {
       const finding = describeSectionDetail_(section.key, detail);
 
-      add(detail, [{ kind: finding.kind, text: finding.text }], finding.redundantIfFlagged === true);
+      add(detail, [{
+        kind: finding.kind,
+        text: finding.text,
+        hasFailed: finding.hasFailed === true,
+        noRecords: finding.noRecords === true
+      }], finding.redundantIfFlagged === true);
     });
+  });
+
+  byReport.forEach(function(item) {
+    const overLimit = digest.rows.find(function(row) {
+      return row.zeroDays && normalizeText_(row.report).toLowerCase() === item.key;
+    });
+
+    item.noData = hasNoData_(item, digest.rows);
+
+    if (overLimit) {
+      item.age = 'day ' + overLimit.zeroDays;
+    }
   });
 
   return Array.from(byReport.values()).sort(function(a, b) {
@@ -2055,6 +2835,30 @@ function buildAlertItems_(digest, result) {
       itemTopRank_(a) - itemTopRank_(b) ||
       a.report.localeCompare(b.report);
   });
+}
+
+/**
+ * True when a red report collected nothing: one of its findings says so, or
+ * the digest's main table shows a count of 0 for it. The count of a failed run
+ * is used only when the main table has none. Its color stays as it is.
+ */
+function hasNoData_(item, rows) {
+  const finished = rows.filter(function(row) {
+    return !row.isProcessing && normalizeText_(row.report).toLowerCase() === item.key;
+  });
+
+  return item.severity === 3 && (
+    item.findings.some(function(finding) {
+      return finding.kind === 'noData';
+    }) ||
+    (finished.length > 0
+      ? finished.every(function(row) {
+        return row.currentCount === 0;
+      })
+      : item.findings.some(function(finding) {
+        return finding.noRecords;
+      }))
+  );
 }
 
 /**
@@ -2083,28 +2887,42 @@ function itemTopRank_(item) {
 }
 
 /**
- * The problem in a few words, such as "Run failed, QA failed" or
- * "0 records, new run started". Not shown in the table for now (the Status
- * column shows only the color); kept for previews and a later layout.
+ * The Remark of a report: what is wrong and for how long, such as
+ * "Run failed · QA failed · day 3" or "0 data count · new".
+ *
+ * A report with no data says "0 data count", with "Run failed" before it only
+ * when the digest gives the run's status as FAILED. The digest also lists
+ * successful runs with no data under Failed runs, with the status SUCCESS, and
+ * can list them under Data validation, although there was no data to check.
  */
 function itemIssueText_(item) {
   const texts = [];
 
-  itemShownFindings_(item).forEach(function(finding) {
-    if (texts.indexOf(finding.text) === -1) {
-      texts.push(finding.text);
+  if (item.noData) {
+    if (item.findings.some(function(finding) {
+      return finding.hasFailed;
+    })) {
+      texts.push('Run failed');
     }
-  });
+
+    texts.push('0 data count');
+  } else {
+    itemShownFindings_(item).forEach(function(finding) {
+      if (texts.indexOf(finding.text) === -1) {
+        texts.push(finding.text);
+      }
+    });
+  }
 
   if (texts.length === 0) {
     texts.push('Needs a look');
   }
 
-  if (item.running) {
-    texts.push('new run started');
+  if (item.age) {
+    texts.push(item.age);
   }
 
-  return texts.join(', ');
+  return texts.join(' · ');
 }
 
 /**
@@ -2112,11 +2930,10 @@ function itemIssueText_(item) {
  * the digest.
  */
 function countVersusUsualText_(count, average) {
-  const usual = Math.round(Number(average) || 0);
   let text = formatNumber_(count) + (Number(count) === 1 ? ' record' : ' records');
 
-  if (usual > 0) {
-    text += ', usually ' + formatNumber_(usual);
+  if (Number.isFinite(average)) {
+    text += ', usually ' + formatNumber_(Math.round(average));
   }
 
   return text;
@@ -2126,11 +2943,10 @@ function countVersusUsualText_(count, average) {
  * "Fill rate 19%, usually 80%".
  */
 function fillVersusUsualText_(fill, average) {
-  const usual = Math.round(Number(average) || 0);
   let text = 'Fill rate ' + Math.round(Number(fill) || 0) + '%';
 
-  if (usual > 0) {
-    text += ', usually ' + usual + '%';
+  if (Number.isFinite(average)) {
+    text += ', usually ' + Math.round(average) + '%';
   }
 
   return text;
@@ -2152,7 +2968,7 @@ function describeFlaggedRow_(row) {
   const findings = [];
 
   if (count === 0) {
-    findings.push({ kind: 'noData', text: '0 records' });
+    findings.push({ kind: 'noData', text: '0 data count' });
   } else if (flagsCount) {
     let kind = 'countChange';
 
@@ -2169,7 +2985,10 @@ function describeFlaggedRow_(row) {
   }
 
   if (count > 0 && fill === 0 && !fillNotApplicable) {
-    findings.push({ kind: 'emptyFields', text: 'Fill rate 0%' });
+    findings.push({
+      kind: 'emptyFields',
+      text: fillVersusUsualText_(fill, row.displayedAverageFillRate)
+    });
   } else if (count > 0 && flagsFill && fill < 100) {
     findings.push({
       kind: 'lowFill',
@@ -2219,9 +3038,9 @@ function describeSectionDetail_(sectionKey, detail) {
 
     if (isSuccess) {
       // The run finished but brought nothing back, which is the same problem
-      // as "0 records", so it is called that everywhere.
+      // as "0 data count", so it is called that everywhere.
       if (/^0+(\.0+)?$/.test(records || '0')) {
-        return { kind: 'noData', text: '0 records', redundantIfFlagged: true };
+        return { kind: 'noData', text: '0 data count', redundantIfFlagged: true };
       }
 
       return { kind: 'runFailed', text: 'Run flagged as failed' };
@@ -2231,7 +3050,9 @@ function describeSectionDetail_(sectionKey, detail) {
       kind: 'runFailed',
       text: status === '' || /fail/i.test(status)
         ? 'Run failed'
-        : 'Run ended as ' + status.toLowerCase()
+        : 'Run ended as ' + status.toLowerCase(),
+      hasFailed: /fail/i.test(status),
+      noRecords: /^0+(\.0+)?$/.test(records)
     };
   }
 
@@ -2462,7 +3283,7 @@ function alertHeadline_(models) {
 
 /**
  * Every table row of the alert, worst project first and worst report first
- * inside each project: [Project, Report, Status].
+ * inside each project: [Project, Report, Status, Remark].
  */
 function buildAlertTableRows_(models) {
   const names = shortProjectNames_(models);
@@ -2475,24 +3296,35 @@ function buildAlertTableRows_(models) {
     const before = rows.length;
 
     model.items.forEach(function(item) {
-      rows.push([project(), reportCell_(item), statusCell_(item.severity)]);
+      rows.push([
+        project(),
+        reportCell_(item),
+        statusCell_(item.severity),
+        rawCell_(itemIssueText_(item))
+      ]);
     });
 
     model.unexplained.forEach(function(section) {
       rows.push([
         project(),
         rawCell_(section.label + ' (' + model.digest.sectionCounts[section.key] + ')'),
-        statusCell_(ALERT_SECTION_SEVERITY[section.key] || 2)
+        statusCell_(ALERT_SECTION_SEVERITY[section.key] || 2),
+        rawCell_('Check the digest')
       ]);
     });
 
     model.processing.forEach(function(row) {
-      rows.push([project(), reportCell_(row), statusCell_(1)]);
+      rows.push([project(), reportCell_(row), statusCell_(1), rawCell_('Still running')]);
     });
 
     // A flag with no report name still gets a row, so no project disappears.
     if (rows.length === before) {
-      rows.push([project(), rawCell_('-'), statusCell_(model.severity)]);
+      rows.push([
+        project(),
+        rawCell_('-'),
+        statusCell_(model.severity),
+        rawCell_('Check the digest')
+      ]);
     }
   });
 
@@ -2521,7 +3353,7 @@ function tableRowCharacters_(row, countLinks) {
  * table including the header, and maximumTableCharacters per table.
  */
 function packTableRows_(rows, countLinks) {
-  const header = [rawCell_('Project'), rawCell_('Report'), rawCell_('Status')];
+  const header = [rawCell_('Project'), rawCell_('Report'), rawCell_('Status'), rawCell_('Remark')];
   const headerCharacters = tableRowCharacters_(header, countLinks);
   const tables = [];
   let current = [];
@@ -2549,7 +3381,9 @@ function packTableRows_(rows, countLinks) {
   return tables.map(function(tableRows) {
     return [{
       type: 'table',
-      column_settings: [{ is_wrapped: true }, { is_wrapped: true }, { is_wrapped: true }],
+      column_settings: header.map(function() {
+        return { is_wrapped: true };
+      }),
       rows: [header].concat(tableRows)
     }];
   });
@@ -2679,7 +3513,7 @@ function tablesToSectionBlocks_(blocks) {
     const lines = block.rows.slice(1).map(function(row) {
       const cells = row.map(tableCellToMrkdwn_);
 
-      return '• ' + cells[0] + '  ·  ' + cells[1] + ': ' + cells[2];
+      return '• ' + cells[0] + '  ·  ' + cells[1] + ': ' + cells[2] + ' ' + cells[3];
     });
 
     alertSectionBlocks_(output, lines);
@@ -3019,6 +3853,7 @@ function testDailySummarySheet() {
   });
 
   writeDailySummarySheet_(spreadsheet, sheetName, evaluations);
+  updateZeroDataTabs_(spreadsheet, digests);
   orderDailySummarySheets_(spreadsheet);
   console.log('Updated %s with %s digest(s) and %s report row(s).',
     sheetName,
@@ -3084,7 +3919,11 @@ function loadAlertModelsNow_(spreadsheet, sheetName) {
     };
   });
 
-  return buildAlertModels_(evaluations);
+  const models = buildAlertModels_(evaluations);
+
+  addProblemAges_(spreadsheet, models, evaluations);
+
+  return models;
 }
 
 /**
