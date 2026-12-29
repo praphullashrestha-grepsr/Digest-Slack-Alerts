@@ -6,10 +6,7 @@ A Google Apps Script that reads Grepsr digest emails from your Gmail and posts o
 
 For teams already using Digest Monitor. New teams can skip to [Setup](#setup).
 
-**What's new**
-
-* A **Remark** column in Slack says what is wrong and for how long, for example "0 data count · day 3".
-* A **Zero Data Rules** tab in your sheet lists reports where 0 data is fine, and for how many days.
+**What's new:** a **Remark** column in Slack says what is wrong and for how long, for example "0 data count · day 3". Long running crawlers now show ⏳ instead of 🟡.
 
 **Before you start**
 
@@ -22,9 +19,7 @@ For teams already using Digest Monitor. New teams can skip to [Setup](#setup).
 2. **Note your settings.** In that code, find `ignoredProjects`, `reportTimezone`, `ignoredSections` and `PROJECT_OWNERS`, and write down your team's values. Pasting the new code replaces them.
 3. **Paste the new code.** Open [`Code.gs`](Code.gs) on GitHub and click **Copy raw file**. In Apps Script, select everything (Ctrl+A), paste and save (Ctrl+S).
 4. **Put your settings back.** Enter the values from step 2 and save again.
-5. **Create the new tab.** Run **refreshDigestSheet**. It posts nothing to Slack. If Google asks for permission, allow it. Your sheet now starts with a **Zero Data Rules** tab.
-6. **Add your rules (optional).** In that tab, pick a project, pick a report and type the days allowed at 0. See [Reports where 0 data is fine](#reports-where-0-data-is-fine).
-7. **Check.** Run **previewPlannedAlert**. The log shows the next alert without posting it. "Nothing needs attention" is fine.
+5. **Check.** Run **previewPlannedAlert**. The log shows the next alert without posting it. "Nothing needs attention" is fine.
 
 Your Script Properties and alert times stay as they are, and you don't need to run **setupMonitoring**.
 
@@ -32,11 +27,12 @@ Your Script Properties and alert times stay as they are, and you don't need to r
 
 * the Slack table has four columns: Project, Report, Status and Remark
 * Status shows only the colored dot
-* reports within their Zero Data Rules limit are not in the alert
 
 On the first day, most remarks have no "new" or day count yet. That starts the next day.
 
-**If something looks wrong,** paste your backup over the code and save. The extra tabs do no harm.
+**If something looks wrong,** paste your backup over the code and save.
+
+**Does your sheet have a Zero Data Rules tab?** That feature was removed. Follow the steps above first, then delete the **Zero Data Rules** tab and the hidden **Report List** tab (**View > Hidden sheets**). Reports listed there alert on 0 data again.
 
 ## What the alert looks like
 
@@ -45,8 +41,9 @@ On the first day, most remarks have no "new" or day count yet. That starts the n
 | Acme (weekly) | Store list | 🔴 | 0 data count · day 8 |
 | Beta | Reviews | 🟡 | 412 records, usually 980 · new |
 | Beta | Prices | ⏳ | Still running |
+| Beta | Catalog | ⏳ | Long running |
 
-🔴 act now (0 data count, failed run, failed QA rules, failed child process) · 🟡 worth a look (count or fill rate alert, long run) · ⏳ still running
+🔴 act now (0 data count, failed run, failed QA rules, failed child process) · 🟡 worth a look (count or fill rate alert) · ⏳ still running or long running
 
 Remark says what is wrong and for how long. **new** means the report got this color today, **day 3** means it has had it since two days ago. The count comes from the daily tabs in the sheet, so keep the last 35 days of them. It starts the day after you install this version.
 
@@ -74,16 +71,6 @@ Use the Google account that receives the digest emails.
 
 Don't add triggers by hand. `setupMonitoring` books one trigger per time in `ALERT_TIMES`, and each run books the next day's, weekends included. To change times, edit `ALERT_TIMES` and run **setupMonitoring** again. Don't delete the `runScheduledAlert` triggers; those are the bookings.
 
-## Reports where 0 data is fine
-
-Some reports have no data on most days. List them in the **Zero Data Rules** tab, the first tab of the sheet, so they alert only after too many days at 0. The tab appears after the first run, or right away if you run **refreshDigestSheet**.
-
-1. Pick the **Project**.
-2. Pick the **Report**.
-3. Type the **Days allowed at 0**, for example 7.
-
-The gray columns show when the report last had data and what the rule is doing. With 7, the report stays quiet for 7 days at 0 and alerts from day 8 until data returns. A failed run still alerts. To remove a rule, clear its three cells. Weekly and monthly digests are listed as separate projects. Leave the hidden **Report List** tab in place; the dropdowns use it.
-
 ## Functions
 
 | Function | Use |
@@ -94,7 +81,6 @@ The gray columns show when the report last had data and what the rule is doing. 
 | `checkReportLinks` | List recent reports with no link |
 | `testSlackBot` | Check the bot can post in your channels |
 | `checkWeeklyAndMonthlyDigests` | Check weekly and monthly digests can be read |
-| `refreshDigestSheet` | Update the sheet tabs, including **Zero Data Rules**, without posting |
 | `resetWindowTo` | Re-post a past period (edit the date inside first) |
 | `testLatestDigest`, `testDailySummarySheet` | Debugging |
 
